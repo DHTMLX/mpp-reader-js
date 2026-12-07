@@ -1,0 +1,58 @@
+{
+  "name": "mpp-reader-js",
+  "version": "0.1.0",
+  "description": "Pure JavaScript decoder for project-management files (MPP14)",
+  "keywords": [
+    "mpp",
+    "msproject",
+    "ms-project",
+    "microsoft-project",
+    "project",
+    "gantt",
+    "parser",
+    "reader",
+    "decoder",
+    "mpp14"
+  ],
+  "homepage": "https://github.com/DHTMLX/mpp-reader-js#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DHTMLX/mpp-reader-js.git"
+  },
+  "bugs": {
+    "url": "https://github.com/DHTMLX/mpp-reader-js/issues"
+  },
+  "license": "LGPL-3.0-only",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.map"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "generate": "node scripts/generate-appendices.mjs",
+    "goldens": "node scripts/update-goldens.mjs",
+    "prepack": "pnpm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "esbuild": "^0.28.2",
+    "esbuild-visualizer": "^0.7.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
