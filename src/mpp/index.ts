@@ -1,5 +1,5 @@
 // The MPP14 reader: container, identity, protection, then the entity tables
-// in the `mpp-14.md` §17 assembly order.
+// in assembly order (§17).
 
 import { Diagnostics } from "../diagnostics.js";
 import {
@@ -22,7 +22,7 @@ import { readCalendars } from "./calendar.js";
 import { CfbContainer, hasSignature, type Container } from "./cfb.js";
 import * as compobj from "./compobj.js";
 import { documentSummary, summary } from "./document.js";
-import { isNativeKey } from "./keys.js";
+import { isSharedKey } from "./keys.js";
 import {
   populateProject,
   Props,
@@ -100,7 +100,13 @@ export function readContainer(container: Container, options: ReaderOptions): Dec
   // §17 assembly order: a resource resolves its calendar, a relation is
   // validated against the task set, and an assignment against both the
   // task and resource sets, so each depends on an earlier table.
-  const calendars = readCalendars(container, producer, xorMask, diagnostics);
+  const calendars = readCalendars(
+    container,
+    projectProps,
+    producer,
+    xorMask,
+    diagnostics,
+  );
   resolveProjectCalendar(projectProps, calendars, properties, diagnostics);
   const resources = readResources(
     container,
@@ -127,7 +133,7 @@ export function readContainer(container: Container, options: ReaderOptions): Dec
   const customKeys = new Set<string>();
   for (const task of tasks) {
     for (const key in task.extended) {
-      if (!isNativeKey(key)) customKeys.add(key);
+      if (isSharedKey(key)) customKeys.add(key);
     }
   }
   const definitions: CustomFieldDefinition[] = [...customKeys].map((key) => ({ key }));

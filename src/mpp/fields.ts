@@ -24,6 +24,11 @@ import { Truncated, type VarMeta } from "./table.js";
 /** Duration unit code 7, days, used when a duration field has no unit field. */
 const DEFAULT_DURATION_UNIT = 7;
 
+/** The message for a NaN or infinity, which no property carries. */
+export const NON_FINITE = "non-finite number dropped; the value is left absent";
+
+const NUMBER_TYPES = new Set(["NUMERIC", "WORK", "CURRENCY", "UNITS", "RATE"]);
+
 export interface RowBytes {
   primary: Uint8Array;
   secondary: Uint8Array | undefined;
@@ -59,12 +64,30 @@ export class FieldReader {
     private readonly owner: number,
   ) {}
 
+  /**
+   * A reader bound to `owner`, the identity used for variable-data lookups
+   * and diagnostics, once that identity has been decoded.
+   */
+  withOwner(owner: number): FieldReader {
+    return new FieldReader(this.map, this.entity, this.row, this.varMeta, this.varData, owner);
+  }
+
   get primaryMeta(): Uint8Array {
     return this.row.primaryMeta;
   }
 
   get secondaryMeta(): Uint8Array | undefined {
     return this.row.secondaryMeta;
+  }
+
+  /**
+   * The primary-metadata bit of field `id`, at `fallback` when the file
+   * stores no field map. The bitmap follows the row's eight-byte header.
+   */
+  metaBit(id: number, fallback: number): boolean | undefined {
+    const position = this.map.position(id) ?? fallback;
+    const byte = this.row.primaryMeta[8 + (position >> 3)];
+    return byte === undefined ? undefined : (byte & (1 << (position & 7))) !== 0;
   }
 
   get fields(): readonly Field[] {
@@ -87,8 +110,7 @@ export class FieldReader {
   }
 
   /**
-   * Reports every mapped field this row cannot supply, as `mpp-14.md` §19
-   * requires: a field outside its record loses data and is not silently
+   * Reports every mapped field this row cannot supply (§19): a field outside its record loses data and is not silently
    * treated as absent.
    */
   reportInvalidFields(diagnostics: Diagnostics): void {
@@ -120,6 +142,26 @@ export class FieldReader {
         entity: this.entity.reference(this.owner),
         field: field.key,
         message,
+      });
+    }
+  }
+
+  /**
+   * Reports every mapped number that `scalars.f64` drops because it is not
+   * finite. Runs for every decoded row, null placeholders included.
+   */
+  reportNonFinite(diagnostics: Diagnostics): void {
+    for (const field of this.map.fields) {
+      if (!NUMBER_TYPES.has(field.dataType)) continue;
+      const bytes = this.fieldBytes(field);
+      if (!bytes || !scalars.isNonFinite(bytes)) continue;
+      diagnostics.push({
+        severity: "warning",
+        code: "unknown_value",
+        stream: this.entity.storage,
+        entity: this.entity.reference(this.owner),
+        field: field.key,
+        message: NON_FINITE,
       });
     }
   }
@@ -186,7 +228,7 @@ export class FieldReader {
     const field = this.map.get(name);
     const bytes = field && this.fieldBytes(field);
     if (!field || !bytes || bytes.length < 8) return undefined;
-    return scalars.rate(bytes, scalars.generalUnit(this.unitCode(field) ?? -1));
+    return scalars.rate(bytes, scalars.rateUnit(this.unitCode(field) ?? -1));
   }
 
   /** Decodes a field by its descriptor's data type. */
@@ -218,7 +260,7 @@ export class FieldReader {
         return tag("units", scalars.units(raw));
       case "RATE":
         if (raw.length < 8) return undefined;
-        return tag("rate", scalars.rate(raw, scalars.generalUnit(this.unitCode(field) ?? -1)));
+        return tag("rate", scalars.rate(raw, scalars.rateUnit(this.unitCode(field) ?? -1)));
       case "DURATION": {
         const value = scalars.i32(raw);
         if (value === undefined) return undefined;

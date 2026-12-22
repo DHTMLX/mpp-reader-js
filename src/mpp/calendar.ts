@@ -1,4 +1,4 @@
-// Calendars, `mpp-14.md` §7.
+// Calendars (§7).
 //
 // `TBkndCal` pairs a 12-byte identity tuple in `FixedData` with two variable
 // payloads: type 1 is the calendar name and type 8 is the calendar definition —
@@ -8,7 +8,8 @@
 // cannot apply the §7.1 fallback itself, and every fixture's `Standard`
 // calendar stores all seven days as "inherit", so an unresolved week would
 // carry no working time at all. The stored flag is kept in
-// `CalendarDay.inherited` so the resolution stays visible.
+// `CalendarDay.inherited` so the resolution stays visible. The root of every
+// chain is the project's default week (project property 37753736).
 
 import { timeOfDay } from "../datetime.js";
 import type { Diagnostics } from "../diagnostics.js";
@@ -19,6 +20,7 @@ import type {
   CalendarException,
   DateTime,
   DiagnosticCode,
+  Extended,
   Producer,
   Recurrence,
   Weekday,
@@ -26,7 +28,9 @@ import type {
   WorkWeek,
 } from "../types.js";
 import type { Container } from "./cfb.js";
-import { WEEK } from "./props.js";
+import { propertyKey } from "./generated/index.js";
+import { nativeKey } from "./keys.js";
+import { WEEK, type Props } from "./props.js";
 import { date, EMPTY, guid, i32, u16, utf16 } from "./scalars.js";
 import { compact, decodeMask, optionalStream } from "./shared.js";
 import { fixedRecord, FixedMeta, VarMeta } from "./table.js";
@@ -62,23 +66,25 @@ interface Period {
 }
 
 /** A day before its periods are rendered; resolution rewrites it in place. */
-interface Day {
+export interface Day {
   weekday: Weekday;
   inherited: boolean;
   working: boolean;
   periods: readonly Period[];
 }
 
+const PROPS_STREAM = "   114/Props";
+
 /**
- * The built-in week a base calendar falls back to (§7.1): Monday through
- * Friday working 08:00–12:00 and 13:00–17:00.
+ * The built-in week used when the project default week (§7.1) is absent or
+ * unusable: Monday through Friday working 08:00–12:00 and 13:00–17:00.
  */
 const DEFAULT_PERIODS: readonly Period[] = [
   { start: 4_800, length: 2_400 },
   { start: 7_800, length: 2_400 },
 ];
 
-interface CalendarDraft {
+export interface CalendarDraft {
   id: number;
   name: string | undefined;
   base: number | undefined;
@@ -91,6 +97,7 @@ interface CalendarDraft {
 
 export function readCalendars(
   container: Container,
+  projectProps: Props,
   producer: Producer,
   xorMask: number,
   diagnostics: Diagnostics,
@@ -150,7 +157,9 @@ export function readCalendars(
       id,
       name: (name && utf16(name)) || undefined,
       base: base > 0 && base !== id ? base : undefined,
-      resource: resource >= 0 ? resource : undefined,
+      // A resource calendar always has a base. A new Project 2013+ file
+      // stores zero, not -1, in both columns of a base calendar.
+      resource: resource >= 0 && base > 0 ? resource : undefined,
       guid: guidRecord && guid(guidRecord),
       week: storedWeek(definition ?? EMPTY),
       exceptions: [],
@@ -182,31 +191,37 @@ export function readCalendars(
     calendars.push(calendar);
   }
 
-  resolveInheritance(calendars);
-  return calendars.map((calendar) =>
-    compact<Calendar>({
-      id: calendar.id,
-      name: calendar.name,
-      base: calendar.base,
-      resource: calendar.resource,
-      guid: calendar.guid,
-      week: calendar.week.map(renderDay),
-      // Empty collections are left out; `week` always has its seven days.
-      exceptions: calendar.exceptions.length > 0 ? calendar.exceptions : undefined,
-      work_weeks:
-        calendar.workWeeks.length > 0
-          ? calendar.workWeeks.map((workWeek) =>
-              compact<WorkWeek>({
-                name: workWeek.name,
-                from: workWeek.from,
-                to: workWeek.to,
-                week: workWeek.week.map(renderDay),
-              }),
-            )
-          : undefined,
-      extended: {},
-    }),
-  );
+  resolveInheritance(calendars, projectDefaultWeek(projectProps, diagnostics));
+  return calendars.map((calendar) => renderCalendar(calendar, {}));
+}
+
+/**
+ * The output form of a resolved calendar draft, shared with the MSPDI
+ * reader, whose calendars carry `extended` values (MPP calendars have none).
+ */
+export function renderCalendar(calendar: CalendarDraft, extended: Extended): Calendar {
+  return compact<Calendar>({
+    id: calendar.id,
+    name: calendar.name,
+    base: calendar.base,
+    resource: calendar.resource,
+    guid: calendar.guid,
+    week: calendar.week.map(renderDay),
+    // Empty collections are left out; `week` always has its seven days.
+    exceptions: calendar.exceptions.length > 0 ? calendar.exceptions : undefined,
+    work_weeks:
+      calendar.workWeeks.length > 0
+        ? calendar.workWeeks.map((workWeek) =>
+            compact<WorkWeek>({
+              name: workWeek.name,
+              from: workWeek.from,
+              to: workWeek.to,
+              week: workWeek.week.map(renderDay),
+            }),
+          )
+        : undefined,
+    extended,
+  });
 }
 
 /** Reads the three identity ints, whose order changed in Project 2013 (§7). */
@@ -449,11 +464,59 @@ function workWeeks(
 }
 
 /**
- * Replaces every inherited day with the day it resolves to: the base
- * calendar's day, or the built-in default week at the root of the chain.
+ * Reads the project default week, the root of every calendar's inheritance
+ * chain (§7.1): project property 37753736 holds seven day records in the
+ * calendar layout. An absent property means the built-in week. A property
+ * shorter than seven records, or one with touching or overlapping periods,
+ * is replaced by the built-in week; a day stored as default takes the
+ * built-in day. Each of those is reported.
  */
-function resolveInheritance(calendars: CalendarDraft[]): void {
-  const resolved = calendars.map((_, index) => resolveWeek(calendars, index, calendars.length));
+function projectDefaultWeek(props: Props, diagnostics: Diagnostics): Day[] {
+  const key = propertyKey("DEFAULT_CALENDAR_HOURS");
+  const bytes = props.get(key);
+  if (bytes === undefined) return builtinWeek();
+  const warn = (code: DiagnosticCode, message: string): void =>
+    diagnostics.push({
+      severity: "warning",
+      code,
+      stream: PROPS_STREAM,
+      offset: props.offset(key),
+      entity: "project",
+      field: nativeKey(key),
+      message,
+    });
+  if (bytes.length < WEEK_WIDTH) {
+    warn(
+      "record_truncated",
+      "project default week is shorter than seven day records; the built-in default week is used",
+    );
+    return builtinWeek();
+  }
+  const week = storedWeek(bytes);
+  if (discardInvalidWeek(week)) {
+    warn(
+      "record_skipped",
+      "project default week has a day whose working times touch or overlap; the built-in default week is used",
+    );
+    return builtinWeek();
+  }
+  if (week.some((day) => day.inherited)) {
+    warn(
+      "unknown_value",
+      "project default week stores a day as default; the built-in day is used for it",
+    );
+    apply(week, builtinWeek());
+  }
+  return week;
+}
+
+/**
+ * Replaces every inherited day with the day it resolves to: the base
+ * calendar's day, or the `root` week (the project default week) at the top
+ * of the chain.
+ */
+export function resolveInheritance(calendars: CalendarDraft[], root: readonly Day[]): void {
+  const resolved = resolvedWeeks(calendars, root);
   for (const [index, calendar] of calendars.entries()) {
     const week = resolved[index]!;
     // A work week inherits from its own calendar's resolved week.
@@ -462,20 +525,93 @@ function resolveInheritance(calendars: CalendarDraft[]): void {
   }
 }
 
-/** Resolves one calendar's week along its base chain; `depth` stops a cycle. */
-function resolveWeek(calendars: readonly CalendarDraft[], index: number, depth: number): Day[] {
-  const calendar = calendars[index]!;
-  const week = calendar.week.map((day) => ({ ...day }));
-  let source: readonly Day[] | undefined;
-  if (depth > 0 && calendar.base !== undefined) {
-    const position = calendars.findIndex((item) => item.id === calendar.base);
-    if (position >= 0 && position !== index) {
-      source = resolveWeek(calendars, position, depth - 1);
+/**
+ * The resolved week of every calendar. An inherited day takes the first day
+ * along the `base` chain that a calendar defines, or the `root` day when the
+ * chain ends, names an absent calendar or the calendar itself, or comes back
+ * to a calendar already on it (a cycle). Every calendar is resolved once and
+ * without recursion, so the cost is linear in the number of calendars
+ * however long the chains are.
+ */
+function resolvedWeeks(calendars: readonly CalendarDraft[], root: readonly Day[]): Day[][] {
+  const index = new Map<number, number>();
+  for (const [position, calendar] of calendars.entries()) {
+    if (!index.has(calendar.id)) index.set(calendar.id, position);
+  }
+  const baseOf = (position: number): number | undefined => {
+    const base = calendars[position]!.base;
+    const found = base === undefined ? undefined : index.get(base);
+    return found === position ? undefined : found;
+  };
+  const resolved: (Day[] | undefined)[] = new Array(calendars.length).fill(undefined);
+  const onPath: boolean[] = new Array(calendars.length).fill(false);
+  for (let start = 0; start < calendars.length; start += 1) {
+    if (resolved[start]) continue;
+    // Walk up to a resolved calendar, the top of the chain, or a cycle.
+    const path = [start];
+    onPath[start] = true;
+    let tail = -1;
+    for (;;) {
+      const next = baseOf(path[path.length - 1]!);
+      if (next === undefined) break;
+      if (onPath[next]) {
+        tail = path.indexOf(next);
+        break;
+      }
+      if (resolved[next]) break;
+      onPath[next] = true;
+      path.push(next);
+    }
+    if (tail < 0) tail = path.length;
+    else resolveCycle(calendars, path.slice(tail), root, resolved);
+    for (let step = tail - 1; step >= 0; step -= 1) {
+      const position = path[step]!;
+      const week = copyWeek(calendars[position]!.week);
+      const base = baseOf(position);
+      apply(week, (base === undefined ? undefined : resolved[base]) ?? root);
+      resolved[position] = week;
+    }
+    for (const position of path) onPath[position] = false;
+  }
+  return resolved.map((week) => week ?? []);
+}
+
+/**
+ * Resolves the calendars of a cycle, given in chain order (each one's base
+ * is the next, the last one's base is the first). A member's inherited day
+ * is the first defined day after it around the cycle, else the root day.
+ */
+function resolveCycle(
+  calendars: readonly CalendarDraft[],
+  members: readonly number[],
+  root: readonly Day[],
+  resolved: (Day[] | undefined)[],
+): void {
+  const count = members.length;
+  const sources: Day[][] = members.map(() => []);
+  for (const weekday of WEEK) {
+    const defined = (member: number): Day | undefined =>
+      calendars[members[member]!]!.week.find((day) => day.weekday === weekday && !day.inherited);
+    // Scanning the cycle twice, backwards, leaves in `next` the nearest
+    // defined day after each member.
+    let next: Day | undefined;
+    for (let step = 2 * count - 1; step >= 0; step -= 1) {
+      const member = step % count;
+      if (step < count) {
+        const day = next ?? root.find((item) => item.weekday === weekday);
+        if (day) sources[member]!.push(day);
+      }
+      next = defined(member) ?? next;
     }
   }
-  apply(week, source ?? defaultWeek());
-  return week;
+  for (const [member, position] of members.entries()) {
+    const week = copyWeek(calendars[position]!.week);
+    apply(week, sources[member]!);
+    resolved[position] = week;
+  }
 }
+
+const copyWeek = (week: readonly Day[]): Day[] => week.map((day) => ({ ...day }));
 
 function apply(week: Day[], source: readonly Day[]): void {
   for (const day of week) {
@@ -488,7 +624,7 @@ function apply(week: Day[], source: readonly Day[]): void {
   }
 }
 
-function defaultWeek(): Day[] {
+export function builtinWeek(): Day[] {
   return WEEK.map((weekday) => {
     const working = weekday !== "sunday" && weekday !== "saturday";
     return { weekday, inherited: false, working, periods: working ? DEFAULT_PERIODS : [] };
@@ -504,7 +640,7 @@ function renderDay(day: Day): CalendarDay {
   });
 }
 
-function renderPeriod(period: Period): WorkPeriod {
+export function renderPeriod(period: Period): WorkPeriod {
   return {
     from: timeOfDay(period.start),
     duration: { raw: period.length, unit: "minutes", minutes: period.length / 10, estimated: false },

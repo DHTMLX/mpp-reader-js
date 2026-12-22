@@ -1,4 +1,4 @@
-// Runtime field maps and their Appendix D fallback, `mpp-14.md` §5.6.
+// Runtime field maps and their built-in fallback (§5.6).
 
 import type { Diagnostics } from "../diagnostics.js";
 import type { EntityRef, FieldKey } from "../types.js";
@@ -19,14 +19,14 @@ const DESCRIPTOR_WIDTH = 28;
 /**
  * The entity tables this reader decodes through the generic field-map path.
  *
- * Calendars and relations are absent on purpose: `mpp-14.md` §7 and §10 give
- * them fixed record layouts with no field map.
+ * Calendars and relations are absent on purpose: they have fixed
+ * record layouts (§7, §10) with no field map.
  */
 export interface Entity {
   /** The human-readable noun used in diagnostics. */
   label: "task" | "resource" | "assignment";
   storage: string;
-  /** Field-map property keys in the order `mpp-14.md` §5.6 tries them. */
+  /** Field-map property keys in the order they are tried (§5.6). */
   fieldMapKeys: readonly string[];
   /** The high half of every field identifier of this entity. */
   fieldClass: number;
@@ -84,6 +84,11 @@ const KNOWN_CATEGORIES = new Set([0x02, 0x03, 0x05, 0x08, 0x0b, 0x13, 0x1d, 0x48
 
 export class FieldMap {
   private readonly names = new Map<string, Field>();
+  /**
+   * Position of each descriptor in the stored map, by field ID. A field's
+   * metadata bit is at its position (§8.3). Empty for the compiled map.
+   */
+  private positions = new Map<number, number>();
 
   private constructor(
     readonly fields: readonly Field[],
@@ -113,10 +118,12 @@ export class FieldMap {
     const malformed: [number, number][] = [];
     const unknown: number[] = [];
     const opaqueMetadata: [number, number][] = [];
+    const positions = new Map<number, number>();
     for (let index = 0; index * DESCRIPTOR_WIDTH < bytes.length; index += 1) {
       const at = index * DESCRIPTOR_WIDTH;
       const offset = u16(bytes, at + 4)!;
       const id = u32(bytes, at + 12)!;
+      if (!positions.has(id)) positions.set(id, index);
       if (id >>> 16 !== entity.fieldClass) continue;
       const category = u16(bytes, at + 20)!;
       if (!KNOWN_CATEGORIES.has(category)) {
@@ -157,12 +164,15 @@ export class FieldMap {
         ),
       );
     }
-    return fields.length === 0
-      ? FieldMap.compiled(entity, malformed, opaqueMetadata)
-      : new FieldMap(fields, false, malformed, unknown, opaqueMetadata);
+    const map =
+      fields.length === 0
+        ? FieldMap.compiled(entity, malformed, opaqueMetadata)
+        : new FieldMap(fields, false, malformed, unknown, opaqueMetadata);
+    map.positions = positions;
+    return map;
   }
 
-  /** The Appendix D map, used when the file's own map is absent or unusable. */
+  /** The built-in fallback map, used when the file's own map is absent or unusable. */
   private static compiled(
     entity: Entity,
     malformed: readonly (readonly [number, number])[],
@@ -188,6 +198,14 @@ export class FieldMap {
     return this.names.get(name);
   }
 
+  /**
+   * The position of field `id` among the stored descriptors, which is the
+   * index of its bit in a metadata row's bitmap.
+   */
+  position(id: number): number | undefined {
+    return this.positions.get(id);
+  }
+
   /** The widest extent any field of a fixed block reaches. */
   maximum(block: number): number {
     let maximum = 0;
@@ -209,7 +227,7 @@ export class FieldMap {
         "warning",
         "fallback_field_map",
         PROPS_STREAM,
-        `${label} runtime field map is absent or unusable; Appendix D fallback is active`,
+        `${label} runtime field map is absent or unusable; the built-in fallback field map is used`,
       );
     }
     for (const [offset, id] of this.malformed) {

@@ -3,13 +3,17 @@
 
 import { describe, expect, it } from "vitest";
 import { readAssignments } from "../src/mpp/assignment.js";
+import { ASSIGNMENT, FieldMap } from "../src/mpp/fieldmap.js";
+import { NON_FINITE } from "../src/mpp/fields.js";
 import { Props } from "../src/mpp/props.js";
 import type { Assignment, Diagnostic, DiagnosticCode } from "../src/types.js";
 import {
   Diagnostics,
+  f64le,
   fixedMeta,
   MemoryContainer,
   put,
+  u16le,
   u32le,
   variableStreams,
   zeros,
@@ -21,7 +25,7 @@ const SECONDARY_META_ROW_WIDTH = 53;
 const PRIMARY_RECORD_WIDTH = 110;
 const SECONDARY_RECORD_WIDTH = 48;
 const NULL_RESOURCE = -65_535;
-/** The fallback (Appendix D.3) VarMeta key of assignment notes. */
+/** The fallback VarMeta key of assignment notes. */
 const NOTES_KEY = 71;
 const STREAMS = ["FixedMeta", "FixedData", "VarMeta", "Var2Data", "Fixed2Meta", "Fixed2Data"];
 
@@ -301,5 +305,89 @@ describe("damage", () => {
     const absent = sample();
     absent.streams.delete(path(name));
     run(absent);
+  });
+});
+
+describe("values", () => {
+  const map = FieldMap.forEntity(Props.empty(), ASSIGNMENT);
+  const field = (name: string) => map.get(name)!;
+  const reportedFor = (diagnostics: readonly Diagnostic[], name: string) =>
+    diagnostics.filter((item) => item.code === "unknown_value" && item.field === field(name).key);
+
+  it("drops and reports every non-finite typed number", () => {
+    const numbers = {
+      ASSIGNMENT_UNITS: "units",
+      WORK: "work",
+      ACTUAL_WORK: "actual_work",
+      REMAINING_WORK: "remaining_work",
+      COST: "cost",
+      ACTUAL_COST: "actual_cost",
+      REMAINING_COST: "remaining_cost",
+    } as const;
+    for (const [name, damaged] of Object.entries(numbers)) {
+      const streams = container([row(1, 1, 1)], true);
+      put(streams.streams.get(path("FixedData"))!, field(name).at, f64le(NaN));
+      const { assignments, diagnostics } = run(streams);
+      // Only the damaged number is dropped.
+      for (const key of Object.values(numbers)) {
+        expect(key in assignments[0]!, `${name}: ${key}`).toBe(key !== damaged);
+      }
+      expect(diagnostics.filter((item) => item.message === NON_FINITE)).toEqual(reportedFor(diagnostics, name));
+      expect(reportedFor(diagnostics, name)).toMatchObject([{ occurrences: 1, entity: { assignment: 1 } }]);
+    }
+    const streams = container([row(1, 1, 1)], true);
+    const variable = variableStreams([
+      { owner: 1, key: field("OVERTIME_WORK").at, payload: f64le(Infinity) },
+    ]);
+    streams.streams.set(path("VarMeta"), variable.meta);
+    streams.streams.set(path("Var2Data"), variable.data);
+    const { assignments, diagnostics } = run(streams);
+    expect(assignments[0]).not.toHaveProperty("overtime_work");
+    expect(reportedFor(diagnostics, "OVERTIME_WORK")).toHaveLength(1);
+  });
+
+  it("names the runtime key of an unaddressed payload", () => {
+    const streams = container([row(1, 1, 1)], true);
+    const variable = variableStreams([
+      { owner: 1, key: 16_414, payload: zeros(8) },
+      { owner: 1, key: 60_000, payload: zeros(8) },
+    ]);
+    streams.streams.set(path("VarMeta"), variable.meta);
+    streams.streams.set(path("Var2Data"), variable.data);
+    const messages = run(streams)
+      .diagnostics.filter((item) => item.code === "opaque_content")
+      .map((item) => item.message);
+    expect(messages).toHaveLength(2);
+    expect(messages[0]).toContain("key 16414 (runtime key of Cost1)");
+    expect(messages[1]).toContain("key 60000 has no");
+  });
+
+  /** Decodes one assignment with a short stored in a primary-record field. */
+  function withShort(name: string, code: number) {
+    const streams = container([row(1, 1, 1)], true);
+    put(streams.streams.get(path("FixedData"))!, field(name).at, u16le(code));
+    const { assignments, diagnostics } = run(streams);
+    return { assignment: assignments[0]!, reported: reportedFor(diagnostics, name).length };
+  }
+
+  it("retains and reports an unknown rate table", () => {
+    const known = withShort("COST_RATE_TABLE", 4);
+    expect([known.assignment.rate_table, known.reported]).toEqual(["e", 0]);
+    const unknown = withShort("COST_RATE_TABLE", 5);
+    expect([unknown.assignment.rate_table, unknown.reported]).toEqual([{ unknown: 5 }, 1]);
+    expect(unknown.assignment.extended).not.toHaveProperty([field("COST_RATE_TABLE").key]);
+  });
+
+  it("keeps a rate scale that is no time unit in extended", () => {
+    const key = field("VARIABLE_RATE_UNITS").key;
+    for (const [code, scale] of [[0, undefined], [3, "days"]] as const) {
+      const { assignment, reported } = withShort("VARIABLE_RATE_UNITS", code);
+      expect([assignment.rate_scale, assignment.extended[key], reported]).toEqual([scale, undefined, 0]);
+    }
+    for (const code of [-1, 6, 8]) {
+      const { assignment, reported } = withShort("VARIABLE_RATE_UNITS", code);
+      expect(assignment).not.toHaveProperty("rate_scale");
+      expect([assignment.extended[key], reported]).toEqual([{ type: "integer", raw: code }, 1]);
+    }
   });
 });

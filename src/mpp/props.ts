@@ -1,4 +1,4 @@
-// Property bags and the project properties they carry, `mpp-14.md` §6.
+// Property bags and the project properties they carry (§6).
 
 import type { Diagnostics } from "../diagnostics.js";
 import { Failure, type Result } from "../error.js";

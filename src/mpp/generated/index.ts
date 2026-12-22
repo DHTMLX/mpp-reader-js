@@ -10,7 +10,7 @@ import {
 
 export { PROPERTY_KEYS, VARIABLE_SUBSTITUTIONS };
 
-/** One Appendix D fallback descriptor. */
+/** One built-in fallback descriptor. */
 export interface GeneratedField {
   name: string;
   dataType: string;
@@ -55,7 +55,7 @@ export const taskFields = registry(TASK_ROWS);
 export const resourceFields = registry(RESOURCE_ROWS);
 export const assignmentFields = registry(ASSIGNMENT_ROWS);
 
-/** The decimal `Props` key of a named property (Appendix A). */
+/** The decimal `Props` key of a named property. */
 export function propertyKey(name: string): number {
   const key = PROPERTY_KEYS[name];
   if (key === undefined) throw new Error(`unknown generated property key ${name}`);

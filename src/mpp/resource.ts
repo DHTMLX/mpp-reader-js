@@ -1,4 +1,4 @@
-// Resources, `mpp-14.md` §9.
+// Resources (§9).
 //
 // Resources reuse the task reader's field-map machinery. What is specific to
 // them is the row-liveness rule, the metadata-driven work/material/cost
@@ -7,12 +7,13 @@
 
 import type { Diagnostics } from "../diagnostics.js";
 import { Failure } from "../error.js";
-import type { Accrual, Producer, Resource, ResourceKind } from "../types.js";
+import type { CostRateTable, Producer, Rate, Resource, ResourceKind } from "../types.js";
 import type { Container } from "./cfb.js";
 import { FieldMap, RESOURCE } from "./fieldmap.js";
-import { FieldReader } from "./fields.js";
+import { FieldReader, NON_FINITE } from "./fields.js";
 import type { Props } from "./props.js";
-import { EMPTY, i32, isFinite } from "./scalars.js";
+import { RATE_TABLE_FIELDS, rates } from "./rate-table.js";
+import { accrual, EMPTY, i32 } from "./scalars.js";
 import { compact, decodeMask, notes, optionalStream, type ReadOptions } from "./shared.js";
 import { fixedRecord, FixedMeta, VarMeta } from "./table.js";
 
@@ -41,6 +42,11 @@ const BASE_FIELDS = new Set([
   "STANDARD_RATE",
   "OVERTIME_RATE",
   "COST_PER_USE",
+  "COST_RATE_A",
+  "COST_RATE_B",
+  "COST_RATE_C",
+  "COST_RATE_D",
+  "COST_RATE_E",
   "ACCRUE_AT",
   "AVAILABLE_FROM",
   "AVAILABLE_TO",
@@ -53,8 +59,6 @@ const BASE_FIELDS = new Set([
   "REMAINING_COST",
   "NOTES",
 ]);
-
-const ACCRUALS: Readonly<Record<number, Accrual>> = { 1: "start", 2: "end", 3: "prorated" };
 
 /** What a resource needs to know about a calendar to find its own. */
 interface CalendarOwner {
@@ -128,14 +132,6 @@ export function readResources(
   }
 
   const version = producer.version ?? 14;
-  if (version > 14) {
-    diagnostics.simple(
-      "warning",
-      "unverified_layout",
-      stream("FixedMeta"),
-      "resource type metadata layout for this producer version has no fixture coverage",
-    );
-  }
 
   const primaryMax = Math.max(fieldMap.maximum(0), MIN_IDENTITY_WIDTH);
   const secondaryMax = Math.max(fieldMap.maximum(1), MIN_SECONDARY_RECORD_WIDTH);
@@ -149,9 +145,9 @@ export function readResources(
       continue;
     }
     if (primary.length < MIN_IDENTITY_WIDTH) continue;
-    const id = i32(primary)!;
     // The leading rows carry synthetic negative identities and no data.
-    if (id < 0) continue;
+    if (i32(primary)! < 0) continue;
+    const id = uniqueId(fieldMap, primary);
     if ((row[0]! & 0x02) !== 0 && !varMeta.containsOwner(id)) {
       skipped(
         offset,
@@ -184,9 +180,22 @@ export function readResources(
     // internal placeholder row at unique ID zero with no name.
     if (id === 0 && name === undefined) continue;
     reader.reportInvalidFields(diagnostics);
+    reader.reportNonFinite(diagnostics);
     resources.push(decodeResource(id, name, reader, calendars, version, options, diagnostics));
   }
   return resources;
+}
+
+/**
+ * The unique ID, read where the field map places it. Project 2010 stores it
+ * first in the record and the display ID second; Project 2013+ stores the
+ * two the other way round, and its field map says so. Falls back to the
+ * record's leading int when the map does not place it in the primary block.
+ */
+export function uniqueId(fieldMap: FieldMap, primary: Uint8Array): number {
+  const field = fieldMap.get("UNIQUE_ID");
+  const mapped = field?.block === 0 ? i32(primary, field.at) : undefined;
+  return mapped ?? i32(primary)!;
 }
 
 function decodeResource(
@@ -209,29 +218,25 @@ function decodeResource(
     });
   };
 
-  const accrueRaw = reader.short("ACCRUE_AT");
-  let accrueAt: Accrual | undefined;
-  if (accrueRaw !== undefined) {
-    accrueAt = ACCRUALS[accrueRaw];
-    if (accrueAt === undefined) {
-      accrueAt = { unknown: accrueRaw };
-      unknown("ACCRUE_AT", "unknown cost accrual retained as a raw code");
-    }
-  }
-  const work = reader.work("WORK");
-  const cost = reader.cost("COST");
-  const maxUnits = reader.units("MAX_UNITS");
+  const resourceKind = kind(reader.primaryMeta, reader.secondaryMeta, version);
   const standardRate = reader.rate("STANDARD_RATE");
-  for (const [field, value] of [
-    ["WORK", work],
-    ["COST", cost],
-    ["MAX_UNITS", maxUnits],
-    ["STANDARD_RATE", standardRate],
+  const overtimeRate = reader.rate("OVERTIME_RATE");
+  for (const [field, rate] of [
+    ["STANDARD_RATE_UNITS", standardRate],
+    ["OVERTIME_RATE_UNITS", overtimeRate],
   ] as const) {
-    if (value && !isFinite(value)) {
-      unknown(field, "non-finite numeric value retained by raw bit pattern");
-    }
+    const message = rate && rateUnitIssue(rate, resourceKind);
+    if (message !== undefined) unknown(field, message);
   }
+  const { tables, damaged } = readRateTables(id, resourceKind, reader, unknown, diagnostics);
+
+  const accrueRaw = reader.short("ACCRUE_AT");
+  const accrueAt = accrueRaw === undefined ? undefined : accrual(accrueRaw);
+  if (typeof accrueAt === "object") {
+    unknown("ACCRUE_AT", "unknown cost accrual retained as a raw code");
+  }
+  const base = damaged.length === 0 ? BASE_FIELDS : new Set(BASE_FIELDS);
+  if (base !== BASE_FIELDS) for (const name of damaged) base.delete(name);
 
   return compact<Resource>({
     id,
@@ -243,26 +248,78 @@ function decodeResource(
     email: reader.nonEmptyText("EMAIL_ADDRESS"),
     material_label: reader.nonEmptyText("MATERIAL_LABEL"),
     guid: reader.guid("GUID"),
-    kind: kind(reader.primaryMeta, reader.secondaryMeta, version),
+    kind: resourceKind,
     calendar: calendars.find((calendar) => calendar.resource === id)?.id,
-    max_units: maxUnits,
+    max_units: reader.units("MAX_UNITS"),
     peak_units: reader.units("PEAK"),
     standard_rate: standardRate,
-    overtime_rate: reader.rate("OVERTIME_RATE"),
+    overtime_rate: overtimeRate,
     cost_per_use: reader.cost("COST_PER_USE"),
+    rate_tables: tables.length === 0 ? undefined : tables,
     accrue_at: accrueAt,
     available_from: reader.date("AVAILABLE_FROM"),
     available_to: reader.date("AVAILABLE_TO"),
-    work,
+    work: reader.work("WORK"),
     actual_work: reader.work("ACTUAL_WORK"),
     remaining_work: reader.work("REMAINING_WORK"),
     overtime_work: reader.work("OVERTIME_WORK"),
-    cost,
+    cost: reader.cost("COST"),
     actual_cost: reader.cost("ACTUAL_COST"),
     remaining_cost: reader.cost("REMAINING_COST"),
     notes: notes(reader.bytes("NOTES")),
-    extended: reader.extended(BASE_FIELDS, options),
+    extended: reader.extended(base, options),
   });
+}
+
+/**
+ * Reads the stored rate tables. `damaged` names the fields of those that could
+ * not be read, whose bytes stay in `extended`.
+ */
+function readRateTables(
+  id: number,
+  resourceKind: ResourceKind,
+  reader: FieldReader,
+  unknown: (field: string, message: string) => void,
+  diagnostics: Diagnostics,
+): { tables: CostRateTable[]; damaged: string[] } {
+  const tables: CostRateTable[] = [];
+  const damaged: string[] = [];
+  for (const [name, table] of RATE_TABLE_FIELDS) {
+    const payload = reader.bytes(name);
+    if (!payload) continue;
+    const rows = rates(payload);
+    if (!rows) {
+      diagnostics.push({
+        severity: "warning",
+        code: "count_mismatch",
+        stream: STORAGE,
+        entity: { resource: id },
+        field: reader.fieldKey(name),
+        message:
+          "cost rate table declares no rows or more than it stores; the table is not decoded",
+      });
+      damaged.push(name);
+      continue;
+    }
+    for (const row of rows) {
+      for (const rate of [row.standard_rate, row.overtime_rate]) {
+        const message = rate && rateUnitIssue(rate, resourceKind);
+        if (message !== undefined) unknown(name, message);
+      }
+      if (!row.standard_rate || !row.overtime_rate || !row.cost_per_use) unknown(name, NON_FINITE);
+    }
+    tables.push({ id: table, rates: rows });
+  }
+  return { tables, damaged };
+}
+
+/** What is wrong with a rate's unit, if anything. */
+function rateUnitIssue(rate: Rate, resourceKind: ResourceKind): string | undefined {
+  if (typeof rate.unit === "object") return "unknown rate unit retained as a raw code";
+  // Project stores code 8 only for material and cost resources.
+  return rate.unit === "flat" && resourceKind === "work"
+    ? "work resource stores a flat rate unit"
+    : undefined;
 }
 
 /**

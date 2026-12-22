@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Regenerates test/golden/*.json.gz from the mpp-reader Rust CLI, the
 // reference this package is a port of. Each file holds the CLI output for one
-// fixture under every option combination the tests compare against.
+// fixture under every option combination the tests compare against:
+// `<stem>.json.gz` for `<stem>.mpp`, `<stem>.xml.json.gz` for `<stem>.xml`
+// (the XML fixtures share their stems with the MPP ones).
 //
 //   node scripts/update-goldens.mjs
 //
@@ -42,7 +44,10 @@ const inspect = (binary, file, flags) =>
   );
 
 mkdirSync(OUTPUT, { recursive: true });
-for (const name of readdirSync(FIXTURES).filter((file) => file.endsWith(".mpp")).sort()) {
+const fixtures = readdirSync(FIXTURES)
+  .filter((file) => file.endsWith(".mpp") || file.endsWith(".xml"))
+  .sort();
+for (const name of fixtures) {
   const file = join(FIXTURES, name);
   const golden = {
     default: inspect(cli, file, []),

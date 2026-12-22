@@ -1,7 +1,7 @@
 {
   "name": "mpp-reader-js",
-  "version": "0.1.0",
-  "description": "Pure JavaScript decoder for project-management files (MPP14)",
+  "version": "0.2.0",
+  "description": "Pure JavaScript reader for Microsoft Project files (.mpp and MS Project XML)",
   "keywords": [
     "mpp",
     "msproject",
@@ -12,7 +12,9 @@
     "parser",
     "reader",
     "decoder",
-    "mpp14"
+    "mpp14",
+    "mspdi",
+    "xml"
   ],
   "homepage": "https://github.com/DHTMLX/mpp-reader-js#readme",
   "repository": {
@@ -31,6 +33,14 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./mpp": {
+      "types": "./dist/mpp.d.ts",
+      "default": "./dist/mpp.js"
+    },
+    "./mspdi": {
+      "types": "./dist/mspdi.d.ts",
+      "default": "./dist/mspdi.js"
     }
   },
   "files": [
@@ -43,15 +53,18 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run",
-    "generate": "node scripts/generate-appendices.mjs",
+    "test": "vitest run --project node",
+    "test:browser": "vitest run --project chromium",
     "goldens": "node scripts/update-goldens.mjs",
     "prepack": "pnpm run build"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@vitest/browser-playwright": "5.1.2",
+    "@xmldom/xmldom": "0.9.12",
     "esbuild": "^0.28.2",
     "esbuild-visualizer": "^0.7.0",
+    "playwright": "1.60.0",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   }

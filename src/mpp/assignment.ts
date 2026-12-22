@@ -1,4 +1,4 @@
-// Assignments, `mpp-14.md` §11.
+// Assignments (§11).
 //
 // Assignments reuse the field-map machinery of tasks and resources. What is
 // specific to them is the ordered set of row rules: stale metadata rows past
@@ -15,7 +15,7 @@ import { ASSIGNMENT, FieldMap } from "./fieldmap.js";
 import { FieldReader } from "./fields.js";
 import { VARIABLE_SUBSTITUTIONS } from "./generated/index.js";
 import type { Props } from "./props.js";
-import { EMPTY, hasUnknownUnit, i32, isFinite } from "./scalars.js";
+import { EMPTY, hasUnknownUnit, i32, rateScale, rateTableId } from "./scalars.js";
 import { compact, decodeMask, notes, type ReadOptions } from "./shared.js";
 import { fixedRecord, FixedMeta, VarMeta } from "./table.js";
 
@@ -50,15 +50,18 @@ const BASE_FIELDS = new Set([
   "LEVELING_DELAY",
   "LEVELING_DELAY_UNITS",
   "DELAY",
+  "COST_RATE_TABLE",
+  "VARIABLE_RATE_UNITS",
   "NOTES",
 ]);
+const BASE_FIELDS_BUT_SCALE = new Set([...BASE_FIELDS].filter((name) => name !== "VARIABLE_RATE_UNITS"));
 
 /**
  * Reads `   114/TBkndAssn` in `FixedMeta` row order. Must run after tasks and
  * resources (§17): every assignment is validated against both sets.
  *
  * The table is optional and decoded last, so damage to it never fails the
- * read (`api.md` reserves `malformed` for damage that keeps the entity tables
+ * read (`malformed` is reserved for damage that keeps the entity tables
  * out of reach): an unreadable primary stream yields no assignments and an
  * `error`, an unreadable secondary stream only loses the GUIDs.
  */
@@ -239,6 +242,7 @@ export function readAssignments(
       id,
     );
     reader.reportInvalidFields(diagnostics);
+    reader.reportNonFinite(diagnostics);
     assignments.push(decodeAssignment(id, task, resource, reader, options, diagnostics));
     reportUnaddressedKeys(varMeta, id, variableKeys, diagnostics);
   }
@@ -275,19 +279,17 @@ function decodeAssignment(
   const levelingDelay = reader.duration("LEVELING_DELAY");
   const delay = reader.duration("DELAY");
 
-  for (const [field, value] of [
-    ["ASSIGNMENT_UNITS", units],
-    ["WORK", work],
-    ["ACTUAL_WORK", actualWork],
-    ["REMAINING_WORK", remainingWork],
-    ["OVERTIME_WORK", overtimeWork],
-    ["COST", cost],
-    ["ACTUAL_COST", actualCost],
-    ["REMAINING_COST", remainingCost],
-  ] as const) {
-    if (value && !isFinite(value)) {
-      unknown(field, "non-finite numeric value retained by raw bit pattern");
-    }
+  const rateTableRaw = reader.short("COST_RATE_TABLE");
+  const rateTable = rateTableRaw === undefined ? undefined : rateTableId(rateTableRaw);
+  if (typeof rateTable === "object") {
+    unknown("COST_RATE_TABLE", "unknown cost rate table retained as a raw code");
+  }
+  const scaleRaw = reader.short("VARIABLE_RATE_UNITS");
+  const scale = scaleRaw === undefined ? undefined : rateScale(scaleRaw);
+  // A scale with no meaning has no typed value; its code stays in `extended`.
+  const unknownScale = scaleRaw !== undefined && scale === undefined;
+  if (unknownScale) {
+    unknown("VARIABLE_RATE_UNITS", "unknown rate scale; the scale is left absent");
   }
   for (const [field, duration] of [
     ["LEVELING_DELAY", levelingDelay],
@@ -313,8 +315,10 @@ function decodeAssignment(
     remaining_cost: remainingCost,
     leveling_delay: levelingDelay,
     delay,
+    rate_table: rateTable,
+    rate_scale: scale === "fixed" ? undefined : scale,
     notes: notes(reader.bytes("NOTES")),
-    extended: reader.extended(BASE_FIELDS, options),
+    extended: reader.extended(unknownScale ? BASE_FIELDS_BUT_SCALE : BASE_FIELDS, options),
   });
 }
 
@@ -337,8 +341,8 @@ function skipped(
 
 /**
  * A variable payload no descriptor addresses has no key to land under in
- * `extended`; it is reported instead of vanishing. A key from Appendix C is a
- * runtime substitution the field map does not apply yet.
+ * `extended`; it is reported instead of vanishing. A key from
+ * `VARIABLE_SUBSTITUTIONS` is one the field map does not apply yet.
  */
 function reportUnaddressedKeys(
   varMeta: VarMeta,
@@ -351,7 +355,7 @@ function reportUnaddressedKeys(
     const substitution = VARIABLE_SUBSTITUTIONS.find(
       (entry) => entry[0] === "Assignment" && entry[2] === key,
     );
-    const note = substitution ? ` (Appendix C runtime key of ${substitution[1]})` : "";
+    const note = substitution ? ` (runtime key of ${substitution[1]})` : "";
     // No entity: the diagnostic aggregates over every assignment carrying the key.
     diagnostics.push({
       severity: "warning",

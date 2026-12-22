@@ -1,8 +1,21 @@
-// Scalar decoding, `mpp-14.md` §4. Every reader takes a byte view and an
+// Scalar decoding (§4). Every reader takes a byte view and an
 // offset into it, and returns `undefined` when the value does not fit.
 
-import { fromProjectDays } from "../datetime.js";
-import type { Cost, DateTime, Duration, Guid, Rate, Unit, Units, Value, Work } from "../types.js";
+import { fromAbsoluteTenths, fromProjectDays } from "../datetime.js";
+import type {
+  Accrual,
+  Cost,
+  CostRateTableId,
+  DateTime,
+  Duration,
+  Guid,
+  Rate,
+  RateUnit,
+  Unit,
+  Units,
+  Value,
+  Work,
+} from "../types.js";
 
 export function u16(bytes: Uint8Array, offset = 0): number | undefined {
   if (offset + 2 > bytes.length) return undefined;
@@ -31,62 +44,49 @@ export function u32(bytes: Uint8Array, offset = 0): number | undefined {
 
 const scratch = new DataView(new ArrayBuffer(8));
 
-export function f64(bytes: Uint8Array, offset = 0): number | undefined {
+function storedF64(bytes: Uint8Array, offset: number): number | undefined {
   if (offset + 8 > bytes.length) return undefined;
   for (let index = 0; index < 8; index += 1) scratch.setUint8(index, bytes[offset + index]!);
   return scratch.getFloat64(0, true);
 }
 
 /**
- * The stored bit pattern of a binary64, as `"0x7FF8000000000000"`. Read from
- * the bytes because a JavaScript number does not keep a NaN payload.
+ * A finite number. NaN and infinities are damage and give `undefined`;
+ * `isNonFinite` tells them from a missing value.
  */
-function f64Bits(bytes: Uint8Array, offset: number): string {
-  let hex = "";
-  for (let index = 7; index >= 0; index -= 1) {
-    hex += bytes[offset + index]!.toString(16).padStart(2, "0");
-  }
-  return `0x${hex.toUpperCase()}`;
+export function f64(bytes: Uint8Array, offset = 0): number | undefined {
+  const value = storedF64(bytes, offset);
+  return Number.isFinite(value) ? value : undefined;
 }
 
-// A non-finite binary64 cannot be a JSON number and has no derived value, so
-// it is kept by its bit pattern alone (`api.md`, "Values").
+export function isNonFinite(bytes: Uint8Array, offset = 0): boolean {
+  const value = storedF64(bytes, offset);
+  return value !== undefined && !Number.isFinite(value);
+}
 
 export function work(bytes: Uint8Array, offset = 0): Work | undefined {
   const raw = f64(bytes, offset);
-  if (raw === undefined) return undefined;
-  return Number.isFinite(raw) ? { raw, hours: raw / 60_000 } : { raw_bits: f64Bits(bytes, offset) };
+  return raw === undefined ? undefined : { raw, hours: raw / 60_000 };
 }
 
 export function cost(bytes: Uint8Array, offset = 0): Cost | undefined {
   const raw = f64(bytes, offset);
-  if (raw === undefined) return undefined;
-  return Number.isFinite(raw) ? { raw, amount: raw / 100 } : { raw_bits: f64Bits(bytes, offset) };
+  return raw === undefined ? undefined : { raw, amount: raw / 100 };
 }
 
 export function units(bytes: Uint8Array, offset = 0): Units | undefined {
   const raw = f64(bytes, offset);
-  if (raw === undefined) return undefined;
-  return Number.isFinite(raw) ? { raw, percent: raw / 100 } : { raw_bits: f64Bits(bytes, offset) };
+  return raw === undefined ? undefined : { raw, percent: raw / 100 };
 }
 
-export function rate(bytes: Uint8Array, unit: Unit, offset = 0): Rate | undefined {
+export function rate(bytes: Uint8Array, unit: RateUnit, offset = 0): Rate | undefined {
   const raw = f64(bytes, offset);
-  if (raw === undefined) return undefined;
-  return Number.isFinite(raw) ? { raw, unit } : { raw_bits: f64Bits(bytes, offset), unit };
+  return raw === undefined ? undefined : { raw, unit };
 }
 
 export function numberValue(bytes: Uint8Array, offset = 0): Value | undefined {
   const raw = f64(bytes, offset);
-  if (raw === undefined) return undefined;
-  return Number.isFinite(raw)
-    ? { type: "number", raw }
-    : { type: "number", raw_bits: f64Bits(bytes, offset) };
-}
-
-/** Whether a binary64-backed value kept its number rather than a bit pattern. */
-export function isFinite(value: { raw_bits?: string | undefined }): boolean {
-  return value.raw_bits === undefined;
+  return raw === undefined ? undefined : { type: "number", raw };
 }
 
 export function compactTimestamp(bytes: Uint8Array, offset = 0): DateTime | undefined {
@@ -98,6 +98,12 @@ export function compactTimestamp(bytes: Uint8Array, offset = 0): DateTime | unde
     return undefined;
   }
   return fromProjectDays(days, tenths);
+}
+
+/** A date stored as absolute tenths of a minute since the project epoch. */
+export function absoluteTimestamp(bytes: Uint8Array, offset = 0): DateTime | undefined {
+  const tenths = i32(bytes, offset);
+  return tenths === undefined ? undefined : fromAbsoluteTenths(tenths);
 }
 
 export function date(bytes: Uint8Array, offset = 0): DateTime | undefined {
@@ -156,7 +162,7 @@ const DURATION_UNITS: Readonly<Record<number, Unit>> = {
   21: "project_default",
 };
 
-/** Decodes a duration, honouring the `-1` absent sentinel of `mpp-14.md` §4.2. */
+/** Decodes a duration, honouring the `-1` absent sentinel (§4.2). */
 export function duration(raw: number, code: number): Duration | undefined {
   return raw === -1 ? undefined : durationValue(raw, code);
 }
@@ -202,6 +208,47 @@ const GENERAL_UNITS: Readonly<Record<number, Unit>> = {
 export function generalUnit(code: number): Unit {
   const raw = code & 0xffff;
   return GENERAL_UNITS[raw] ?? { unknown: raw };
+}
+
+/**
+ * Rate-unit fields (§4.4): the general enumeration for codes 1–7 and
+ * `0xFFFF`, and code 8 for a flat rate with no time unit. Project offers no
+ * elapsed unit for a rate, so codes 9–14 are kept as unknown, like any other
+ * code.
+ */
+export function rateUnit(code: number): RateUnit {
+  const raw = code & 0xffff;
+  if (raw === 8) return "flat";
+  if ((raw >= 1 && raw <= 7) || raw === 0xffff) return generalUnit(raw);
+  return { unknown: raw };
+}
+
+const ACCRUALS: Readonly<Record<number, Accrual>> = { 1: "start", 2: "end", 3: "prorated" };
+
+/**
+ * When a cost is charged (`ACCRUE` fields, MSPDI `AccrueAt` and
+ * `FixedCostAccrual`).
+ */
+export function accrual(code: number): Accrual {
+  return ACCRUALS[code] ?? { unknown: code };
+}
+
+const RATE_TABLES: readonly CostRateTableId[] = ["a", "b", "c", "d", "e"];
+
+/** The rate table of an assignment or of an MSPDI `Rate` row. */
+export function rateTableId(code: number): CostRateTableId {
+  return RATE_TABLES[code] ?? { unknown: code };
+}
+
+/**
+ * What an assignment's rate scale code (`VARIABLE_RATE_UNITS`, MSPDI
+ * `RateScale`) says: `"fixed"` for code 0, a fixed quantity or no material; a
+ * time unit; or `undefined` for a code with no meaning. The codes are those of
+ * `generalUnit`; only its time units are a scale.
+ */
+export function rateScale(code: number): Unit | "fixed" | undefined {
+  if (code === 0) return "fixed";
+  return (code >= 1 && code <= 5) || code === 7 ? generalUnit(code) : undefined;
 }
 
 /** Copies bytes out of a stream buffer so the result owns its memory. */

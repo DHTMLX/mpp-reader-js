@@ -1,4 +1,4 @@
-// Task relations, `mpp-14.md` §10.
+// Task relations (§10).
 //
 // Relations have no field map: `TBkndCons` stores fixed 20-byte records
 // addressed by 10-byte metadata rows, and only the lag placement is
@@ -22,6 +22,11 @@ const KINDS: readonly RelationKind[] = [
   "start_to_finish",
   "start_to_start",
 ];
+
+/** The relation kind of a stored type code; an unknown code is kept raw. */
+export function relationKind(raw: number): RelationKind {
+  return (Number.isInteger(raw) && raw >= 0 ? KINDS[raw] : undefined) ?? { unknown: raw };
+}
 
 /** What relation validation needs to know about a task. */
 export interface TaskParentage {
@@ -62,14 +67,6 @@ export function readRelations(
   }
 
   const version = producer.version ?? 14;
-  if (version > 14) {
-    diagnostics.simple(
-      "warning",
-      "unverified_layout",
-      stream("FixedData"),
-      "relation lag placement for this producer version has no fixture coverage",
-    );
-  }
 
   const ancestry = new Ancestry(tasks);
   // Keyed by unique ID in first-seen order; a later row replaces the value.
@@ -126,7 +123,7 @@ export function readRelations(
 
 /**
  * Resolved task parentage, used to reject the structurally invalid links
- * `mpp-14.md` §10 lists.
+ * (§10).
  */
 export class Ancestry {
   private readonly parents = new Map<number, number | undefined>();

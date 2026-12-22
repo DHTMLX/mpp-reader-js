@@ -1,9 +1,6 @@
 // The building blocks: scalars, tables, property bags, field maps and the
 // small rules of each entity reader.
 
-import { existsSync } from "node:fs";
-import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { fromAbsoluteTenths, fromProjectDays, timeOfDay } from "../src/datetime.js";
 import { Failure } from "../src/error.js";
@@ -19,10 +16,10 @@ import {
   taskFields,
   VARIABLE_SUBSTITUTIONS,
 } from "../src/mpp/generated/index.js";
-import { nativeKey, sharedSlot } from "../src/mpp/keys.js";
+import { elementKey, isSharedKey, nativeKey, sharedSlot } from "../src/mpp/keys.js";
 import { populateProject, Props, resolveProjectCalendar } from "../src/mpp/props.js";
 import { Ancestry } from "../src/mpp/relation.js";
-import { kind } from "../src/mpp/resource.js";
+import { kind, uniqueId } from "../src/mpp/resource.js";
 import * as scalars from "../src/mpp/scalars.js";
 import { fixedRecord, FixedMeta, Truncated, VarMeta } from "../src/mpp/table.js";
 import {
@@ -99,6 +96,11 @@ describe("scalars", () => {
     expect(scalars.generalUnit(13)).toBe("elapsed_years");
     expect(scalars.generalUnit(-1)).toBe("hours");
     expect(scalars.generalUnit(99)).toEqual({ unknown: 99 });
+    // A rate-unit field reads 8 as a flat rate and has no elapsed units.
+    expect(scalars.rateUnit(2)).toBe("hours");
+    expect(scalars.rateUnit(-1)).toBe("hours");
+    expect(scalars.rateUnit(8)).toBe("flat");
+    expect(scalars.rateUnit(9)).toEqual({ unknown: 9 });
   });
 
   it("treats the reserved compact timestamps as absent", () => {
@@ -113,23 +115,21 @@ describe("scalars", () => {
     expect(scalars.compactTimestamp(zeros(3))).toBeUndefined();
   });
 
-  it("derives values from finite numbers and keeps the bits of the rest", () => {
+  it("derives values from finite numbers and drops the rest", () => {
     expect(scalars.work(f64le(2_400_000))).toEqual({ raw: 2_400_000, hours: 40 });
     expect(scalars.cost(f64le(125_000))).toEqual({ raw: 125_000, amount: 1_250 });
     expect(scalars.units(f64le(5_000))).toEqual({ raw: 5_000, percent: 50 });
     expect(scalars.rate(f64le(12.5), "hours")).toEqual({ raw: 12.5, unit: "hours" });
     const nan = Uint8Array.of(1, 0, 0, 0, 0, 0, 0xf8, 0x7f);
-    expect(scalars.work(nan)).toEqual({ raw_bits: "0x7FF8000000000001" });
-    expect(scalars.rate(f64le(-Infinity), "days")).toEqual({
-      raw_bits: "0xFFF0000000000000",
-      unit: "days",
-    });
-    expect(scalars.numberValue(f64le(Infinity))).toEqual({
-      type: "number",
-      raw_bits: "0x7FF0000000000000",
-    });
-    expect(scalars.isFinite(scalars.cost(f64le(1))!)).toBe(true);
-    expect(scalars.isFinite(scalars.cost(nan)!)).toBe(false);
+    expect(scalars.work(nan)).toBeUndefined();
+    expect(scalars.cost(nan)).toBeUndefined();
+    expect(scalars.units(nan)).toBeUndefined();
+    expect(scalars.rate(f64le(-Infinity), "days")).toBeUndefined();
+    expect(scalars.numberValue(f64le(Infinity))).toBeUndefined();
+    // Damage is told from a missing value.
+    expect(scalars.isNonFinite(nan)).toBe(true);
+    expect(scalars.isNonFinite(f64le(1))).toBe(false);
+    expect(scalars.isNonFinite(zeros(7))).toBe(false);
   });
 
   it("decodes UTF-16 up to the first NUL, replacing unpaired surrogates", () => {
@@ -256,13 +256,28 @@ describe("identity and keys", () => {
   });
 
   it("names shared slots in snake case and native fields by identifier", () => {
-    expect(sharedSlot("OUTLINE_CODE3")).toEqual({ key: "outline_code3", flag: false });
-    expect(sharedSlot("FLAG12")).toEqual({ key: "flag12", flag: true });
+    expect(sharedSlot("OUTLINE_CODE3")).toEqual({ key: "outline_code3", flag: false, kind: "outline_code" });
+    expect(sharedSlot("FLAG12")).toEqual({ key: "flag12", flag: true, kind: "flag" });
     expect(sharedSlot("TEXT30")?.key).toBe("text30");
     for (const name of ["TEXT0", "DURATION1_UNITS", "START", "COST_VARIANCE", "FLAGS"]) {
       expect(sharedSlot(name)).toBeUndefined();
     }
     expect(nativeKey(0x0b40_00a4)).toBe("mpp14:0x0B4000A4");
+  });
+
+  it("counts only shared slots as custom keys, as Rust's FieldKey::Shared", () => {
+    expect(isSharedKey("text3")).toBe(true);
+    expect(isSharedKey("outline_code1")).toBe(true);
+    expect(isSharedKey("mpp14:0x0B4000A4")).toBe(false);
+    expect(isSharedKey("mspdi:0x0B400033")).toBe(false);
+    expect(isSharedKey("mspdi:FreeSlack")).toBe(false);
+  });
+
+  it("gives native and element keys their format prefix", () => {
+    expect(nativeKey(0x0b40_00a4, "mpp14")).toBe("mpp14:0x0B4000A4");
+    expect(nativeKey(0x0b40_0033, "mspdi")).toBe("mspdi:0x0B400033");
+    expect(elementKey("mspdi", "FreeSlack")).toBe("mspdi:FreeSlack");
+    expect(JSON.stringify(elementKey("mspdi", "FreeSlack"))).toBe('"mspdi:FreeSlack"');
   });
 });
 
@@ -283,17 +298,6 @@ describe("generated registry", () => {
       block: 0,
       at: 0,
     });
-  });
-
-  // The appendices live in the Rust repository; without it there is nothing
-  // to compare the generated module against.
-  const script = fileURLToPath(new URL("../scripts/generate-appendices.mjs", import.meta.url));
-  const formats = new URL(
-    `../${process.env.MPP_READER_RUST ?? "../mpp-reader"}/specs/formats/`,
-    import.meta.url,
-  );
-  it.skipIf(!existsSync(formats))("is current with the appendices", () => {
-    execFileSync(process.execPath, [script, "--check"], { stdio: "pipe" });
   });
 });
 
@@ -486,7 +490,7 @@ describe("field maps", () => {
   it("keeps the fallback assignment map's own variable keys", () => {
     const map = FieldMap.forEntity(empty, ASSIGNMENT);
     expect(map.fallback).toBe(true);
-    // Appendix C would move Cost1 to key 16414 on a runtime map only.
+    // Only a runtime map would move Cost1 to key 16414.
     expect(map.get("COST1")).toMatchObject({ block: -1, at: 119, key: "cost1" });
     expect(map.get("DELAY")).toMatchObject({ block: 0, at: 24 });
     expect(map.get("PARENT_TASK_UNIQUE_ID")).toBeUndefined();
@@ -524,6 +528,61 @@ describe("field maps", () => {
       ["opaque_content", 2],
     ]);
     expect(report(map, false)).toEqual([]);
+  });
+
+  /** A task reader over `primaryMeta` and an empty primary record. */
+  const metaReader = (map: FieldMap, primaryMeta: Uint8Array): FieldReader =>
+    new FieldReader(
+      map,
+      TASK,
+      {
+        primary: zeros(16),
+        secondary: undefined,
+        primaryMeta,
+        secondaryMeta: undefined,
+        primaryOffset: 0,
+        secondaryOffset: undefined,
+      },
+      ok(VarMeta.parse(zeros(24))),
+      zeros(0),
+      1,
+    );
+
+  it("reads a metadata bit at the field's descriptor position", () => {
+    const map = taskMap(
+      descriptor(0, 0x0b40_0056, 0x02),
+      // Another class still takes a position.
+      descriptor(0, 0x0c40_0001, 0x02),
+      descriptor(4, 0x0b40_0017, 0x02),
+      descriptor(0, 0x0b40_00d3, 0x0b),
+      descriptor(0, 0x0b40_00d3, 0x0b),
+    );
+    expect([map.position(0x0c40_0001), map.position(0x0b40_00d3), map.position(1)]).toEqual([
+      1,
+      3,
+      undefined,
+    ]);
+    const meta = zeros(47);
+    expect(metaReader(map, meta).metaBit(0x0b40_00d3, 33)).toBe(false);
+    meta[8] = 0x08;
+    expect(metaReader(map, meta).metaBit(0x0b40_00d3, 33)).toBe(true);
+    // A mapped field ignores the fallback bit.
+    meta[8] = 0;
+    meta[12] = 0x02;
+    expect(metaReader(map, meta).metaBit(0x0b40_00d3, 33)).toBe(false);
+  });
+
+  it("reads a metadata bit at the fallback position without a stored map", () => {
+    const map = FieldMap.forEntity(empty, TASK);
+    expect(map.position(0x0b40_00d3)).toBeUndefined();
+    // Bit 33 is byte 8 + 4, bit 1; byte 5 stays zero.
+    const meta = zeros(47);
+    meta[12] = 0x02;
+    expect(metaReader(map, meta).metaBit(0x0b40_00d3, 33)).toBe(true);
+    meta[12] = 0xfd;
+    meta[5] = 0xff;
+    expect(metaReader(map, meta).metaBit(0x0b40_00d3, 33)).toBe(false);
+    expect(metaReader(map, zeros(12)).metaBit(0x0b40_00d3, 33)).toBeUndefined();
   });
 
   it("decodes a primary record through the fallback offsets", () => {
@@ -599,7 +658,7 @@ describe("tasks", () => {
     expect(chooseSecondaryMeta(zeros(8), 19)).toBeUndefined();
   });
 
-  it("validates extended enumerations, percentages and numbers", () => {
+  it("validates extended enumerations and percentages", () => {
     const field = (dataType: string) => ({ dataType }) as Parameters<typeof extendedUnknownValue>[0];
     const integer = (raw: number) => ({ type: "integer", raw }) as const;
     const enumeration = "unknown enumeration value retained as a raw code";
@@ -612,9 +671,6 @@ describe("tasks", () => {
     expect(extendedUnknownValue(field("TIME_UNITS"), integer(0x27))).toBeUndefined();
     expect(extendedUnknownValue(field("TIME_UNITS"), integer(14))).toBe(enumeration);
     expect(extendedUnknownValue(field("SHORT"), integer(-5))).toBeUndefined();
-    expect(
-      extendedUnknownValue(field("WORK"), { type: "work", raw_bits: "0x7FF8000000000000" }),
-    ).toBe("non-finite numeric value retained by raw bit pattern");
     expect(
       extendedUnknownValue(field("DURATION"), {
         type: "duration",
@@ -633,6 +689,35 @@ describe("resources", () => {
     expect(kind(primary, undefined, 15)).toBe("material");
     primary[12] = 0x10;
     expect(kind(primary, undefined, 15)).toBe("work");
+  });
+
+  it("reads the unique ID where the field map places it", () => {
+    const record = concat(u32le(4), u32le(9));
+    const resourceMap = (...ids: number[]) =>
+      FieldMap.forEntity(
+        ok(
+          Props.parse(
+            propertyBag([
+              [
+                propertyKey("RESOURCE_FIELD_MAP"),
+                concat(
+                  ...ids.map((id, index) =>
+                    put(put(put(zeros(28), 4, u16le(index * 4)), 12, u32le(id)), 20, u16le(0x02)),
+                  ),
+                ),
+              ],
+            ]),
+          ),
+        ),
+        RESOURCE,
+      );
+    // Project 2013+: the display ID first, then the unique ID.
+    expect(uniqueId(resourceMap(0x0c40_0000, 0x0c40_001b), record)).toBe(9);
+    // Project 2010 and the compiled map: the unique ID first.
+    expect(uniqueId(resourceMap(0x0c40_001b, 0x0c40_0000), record)).toBe(4);
+    expect(uniqueId(FieldMap.forEntity(Props.empty(), RESOURCE), record)).toBe(4);
+    // A map that does not place it falls back to the leading int.
+    expect(uniqueId(resourceMap(0x0c40_0000), record)).toBe(4);
   });
 
   it("is a cost resource only when the secondary bit is set", () => {

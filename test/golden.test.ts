@@ -25,10 +25,13 @@ describe.each(FIXTURE_NAMES)("%s", (name) => {
   });
 
   it("matches the reference output with document metadata", () => {
+    // The golden keeps only the parts that differ from `default`; each is
+    // compared as text too, so key order is checked as for the other variants.
     const decoded = read(bytes, { documentMetadata: true });
-    expect(JSON.parse(toJson(decoded.project.properties))).toEqual(
-      expected.document_metadata.properties,
-    );
-    expect(decoded.diagnostics).toEqual(expected.document_metadata.diagnostics);
+    const { properties, diagnostics } = expected.document_metadata;
+    expect(JSON.parse(toJson(decoded.project.properties))).toEqual(properties);
+    expect(toJson(decoded.project.properties)).toBe(JSON.stringify(properties));
+    expect(JSON.parse(toJson(decoded.diagnostics))).toEqual(diagnostics);
+    expect(toJson(decoded.diagnostics)).toBe(JSON.stringify(diagnostics));
   });
 });

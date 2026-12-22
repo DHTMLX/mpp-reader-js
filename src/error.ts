@@ -32,7 +32,10 @@ export class ReadError extends Error {
 }
 
 export function notAContainer(): ReadError {
-  return new ReadError("not_a_container", "input is not a Compound File Binary container");
+  return new ReadError(
+    "not_a_container",
+    "input is neither a Compound File Binary container nor an XML document",
+  );
 }
 
 export function unsupportedFormat(identity?: string): ReadError {
@@ -47,8 +50,8 @@ export function passwordProtected(): ReadError {
   return new ReadError("password_protected", "the project is password protected");
 }
 
-export function malformed(message: string, stream?: string): ReadError {
-  return new ReadError("malformed", `malformed project file: ${message}`, { stream });
+export function malformed(message: string, stream?: string, offset?: number): ReadError {
+  return new ReadError("malformed", `malformed project file: ${message}`, { stream, offset });
 }
 
 /**

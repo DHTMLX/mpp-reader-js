@@ -2,9 +2,6 @@
 
 version: '3'
 
-vars:
-  GREETING: Hello, world!
-
 tasks:
   build:
     desc: Build dist/ (ES modules and type declarations)
@@ -13,13 +10,16 @@ tasks:
       - pnpm run build
 
   size:
-    desc: Report minified/gzipped bundle size and write a treemap to reports/bundle.html
+    desc: Report minified/gzipped bundle size per entry point and write treemaps to reports/<name>.html
     cmds:
       - rm -rf reports && mkdir -p reports
-      - pnpm exec esbuild src/index.ts --bundle --minify --format=esm --platform=neutral --outfile=reports/bundle.min.js --metafile=reports/meta.json --analyze --log-level=warning
-      - echo "minified $(wc -c < reports/bundle.min.js | tr -d ' ') B, gzipped $(gzip -9c reports/bundle.min.js | wc -c | tr -d ' ') B"
-      - pnpm exec esbuild-visualizer --metadata reports/meta.json --filename reports/bundle.html --title "mpp-reader-js bundle"
-      - echo "treemap - reports/bundle.html"
+      - |
+        for name in index mpp mspdi; do
+          pnpm exec esbuild src/$name.ts --bundle --minify --format=esm --platform=neutral --outfile=reports/$name.min.js --metafile=reports/$name.meta.json --log-level=warning
+          echo "$name: minified $(wc -c < reports/$name.min.js | tr -d ' ') B, gzipped $(gzip -9c reports/$name.min.js | wc -c | tr -d ' ') B"
+          pnpm exec esbuild-visualizer --metadata reports/$name.meta.json --filename reports/$name.html --title "mpp-reader-js $name bundle"
+        done
+      - echo "treemaps - reports/index.html, reports/mpp.html, reports/mspdi.html"
 
   publish:
     desc: Test, build and publish

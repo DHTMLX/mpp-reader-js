@@ -29,7 +29,7 @@ const ADMINISTRATIVE_ROWS = 3;
 const DELETED = 0x02;
 const PREFERRED = 0x04;
 
-// With no field map in the project properties the Appendix D fallback applies.
+// With no field map in the project properties the built-in fallback applies.
 const FALLBACK = FieldMap.forEntity(Props.empty(), TASK);
 const RECORD_WIDTH = FALLBACK.maximum(0);
 const offsetOf = (name: string): number => FALLBACK.get(name)!.at;
@@ -45,6 +45,8 @@ interface Row {
   order?: number;
   /** Byte +8 of the secondary metadata row: scheduling and active bits. */
   secondaryFlags?: number;
+  /** The FIXED_COST_ACCRUAL code. */
+  accrual?: number;
   /** Whether the row owns variable data (a name payload). */
   owned?: boolean;
   /** Where the row's record starts, when not its natural slot. */
@@ -64,6 +66,7 @@ function decode(
     put(primary, at + offsetOf("UNIQUE_ID"), u32le(row.id));
     put(primary, at + offsetOf("ID"), u32le(row.displayId ?? row.id));
     put(primary, at + offsetOf("PARENT_TASK_UNIQUE_ID"), u32le(row.parent ?? 0));
+    put(primary, at + offsetOf("FIXED_COST_ACCRUAL"), u16le(row.accrual ?? 3));
     // A date, so the row is not taken for a null placeholder.
     put(primary, at + offsetOf("SCHEDULED_START"), concat(u16le(4_800), u16le(15_598)));
     put(secondaryData, index * SECONDARY_RECORD_WIDTH + 16, u32le(row.order ?? index));
@@ -142,6 +145,14 @@ describe("task rows", () => {
         3,
       ]),
     );
+  });
+
+  it("retains and reports an unknown fixed cost accrual", () => {
+    const { tasks, diagnostics } = decode([{ id: 1, accrual: 2 }, { id: 2, accrual: 9 }]);
+    expect(tasks.map((task) => task.fixed_cost_accrual)).toEqual(["end", { unknown: 9 }]);
+    expect(
+      diagnostics.filter((item) => item.field === FALLBACK.get("FIXED_COST_ACCRUAL")!.key),
+    ).toMatchObject([{ severity: "warning", code: "unknown_value", entity: { task: 2 } }]);
   });
 
   it("drops a task that names itself as its parent", () => {

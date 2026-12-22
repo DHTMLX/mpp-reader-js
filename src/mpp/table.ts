@@ -1,4 +1,4 @@
-// Fixed and variable table primitives, `mpp-14.md` §5.
+// Fixed and variable table primitives (§5).
 
 import { Failure, type Result } from "../error.js";
 import { i32, u16, u32 } from "./scalars.js";

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { detect, read, ReadError, readWithOptions } from "../src/index.js";
+import * as entry from "../src/index.js";
+import { detect, read, ReadError } from "../src/index.js";
 import { fixture } from "./helpers.js";
 
 const SAMPLE = fixture("07_resources_and_custom_fields");
@@ -40,6 +41,12 @@ function undefinedPaths(value: unknown, path = "$", found: string[] = []): strin
   return found;
 }
 
+describe("exports", () => {
+  it("has no readWithOptions: read(input, options) replaces it", () => {
+    expect("readWithOptions" in entry).toBe(false);
+  });
+});
+
 describe("detect", () => {
   it("identifies a project file", () => {
     expect(detect(SAMPLE)).toBe("mpp14");
@@ -68,8 +75,12 @@ describe("read", () => {
     expect(read(Buffer.from(SAMPLE))).toEqual(expected);
   });
 
-  it("rejects a value that is not bytes", () => {
-    expect(() => read("text" as unknown as Uint8Array)).toThrow(TypeError);
+  it("rejects a value that is neither bytes nor a string", () => {
+    expect(() => read(42 as unknown as Uint8Array)).toThrow(TypeError);
+  });
+
+  it("reads a string as XML text; one that is not XML is not a container", () => {
+    expect(() => read("text")).toThrow(expect.objectContaining({ code: "not_a_container" }));
   });
 
   it("is deterministic and leaves its input untouched", () => {
@@ -95,16 +106,6 @@ describe("read", () => {
     );
     expect(binary?.raw).toBeInstanceOf(Uint8Array);
     expect((binary!.raw as Uint8Array).buffer).not.toBe(input.buffer);
-  });
-
-  it("applies the options of the WebAssembly-compatible signature", () => {
-    expect(readWithOptions(SAMPLE, true)).toEqual(read(SAMPLE));
-    expect(readWithOptions(SAMPLE, false, null)).toEqual(
-      read(SAMPLE, { preserveUnknownFields: false }),
-    );
-    expect(readWithOptions(SAMPLE, false, false)).toEqual(
-      read(SAMPLE, { preserveUnknownFields: false, includeCustomFlags: false }),
-    );
   });
 
   it("omits native keys and their diagnostics when unknown fields are not preserved", () => {
@@ -135,7 +136,7 @@ describe("read errors", () => {
   it("reports input that is not a container", () => {
     const error = readError(() => read(new TextEncoder().encode("not a project")));
     expect(error.code).toBe("not_a_container");
-    expect(error.message).toBe("input is not a Compound File Binary container");
+    expect(error.message).toBe("input is neither a Compound File Binary container nor an XML document");
     expect(error.name).toBe("ReadError");
   });
 

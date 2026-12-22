@@ -1,4 +1,4 @@
-// Tasks, `mpp-14.md` §8.
+// Tasks (§8).
 
 import type { Diagnostics } from "../diagnostics.js";
 import { Failure, malformed } from "../error.js";
@@ -16,7 +16,7 @@ import type { Container } from "./cfb.js";
 import { FieldMap, TASK, type Field } from "./fieldmap.js";
 import { FieldReader } from "./fields.js";
 import { TASK_TYPES, type Props } from "./props.js";
-import { hasUnknownUnit, i32, isFinite, u32 } from "./scalars.js";
+import { accrual, hasUnknownUnit, i32, u32 } from "./scalars.js";
 import {
   compact,
   decodeMask,
@@ -40,6 +40,12 @@ const REQUIRED_RECORD_DENOMINATOR = 4;
  * 2010 and 2013 fixtures, 93 in the Project 16.0 fixtures 09 and 10.
  */
 const VERIFIED_SECONDARY_META_WIDTHS = [92, 93];
+/**
+ * The boolean field whose metadata bit is set on a collapsed summary (§8.3),
+ * and its bit in a Project 2010 field map, used when a file stores no map.
+ */
+const COLLAPSED_FIELD = 0x0b40_00d3;
+const COLLAPSED_FALLBACK_BIT = 33;
 
 /** Base properties are typed fields; every other mapped field is extended. */
 const BASE_FIELDS = new Set([
@@ -63,6 +69,8 @@ const BASE_FIELDS = new Set([
   "DEADLINE",
   "WORK",
   "COST",
+  "FIXED_COST",
+  "FIXED_COST_ACCRUAL",
   "PERCENT_COMPLETE",
   "PERCENT_WORK_COMPLETE",
   "PRIORITY",
@@ -182,15 +190,6 @@ export function readTasks(
     );
   }
 
-  if (producer.version !== undefined && producer.version > 14) {
-    diagnostics.simple(
-      "warning",
-      "unverified_layout",
-      stream("Fixed2Meta"),
-      "task metadata layout for this producer version has no fixture coverage",
-    );
-  }
-
   const version = producer.version ?? 14;
   const primaryMax = Math.max(fieldMap.maximum(0), EXACT_NULL_RECORD_WIDTH);
   const secondaryMax = Math.max(fieldMap.maximum(1), MIN_SECONDARY_RECORD_WIDTH);
@@ -212,13 +211,12 @@ export function readTasks(
       );
       continue;
     }
-    const id = i32(primary)!;
     const deleted = (row[0]! & 0x02) !== 0;
     const secondary =
       secondaryMeta && secondaryData
         ? fixedRecord(secondaryData, secondaryMeta.meta, index, secondaryMax)
         : undefined;
-    const reader = new FieldReader(
+    const unbound = new FieldReader(
       fieldMap,
       TASK,
       {
@@ -231,8 +229,12 @@ export function readTasks(
       },
       varMeta,
       varData,
-      id,
+      0,
     );
+    // The owner is unknown until UNIQUE_ID is decoded; fall back to the
+    // record's leading i32 when the field map does not place it.
+    const id = unbound.integer("UNIQUE_ID") ?? i32(primary)!;
+    const reader = unbound.withOwner(id);
     const isNull = primary.length === EXACT_NULL_RECORD_WIDTH || isNullPlaceholder(reader);
     if (
       !isNull &&
@@ -247,6 +249,7 @@ export function readTasks(
     }
 
     if (!isNull) reader.reportInvalidFields(diagnostics);
+    reader.reportNonFinite(diagnostics);
 
     // The secondary record carries the display-order key; without it the
     // physical row order stands in.
@@ -335,7 +338,7 @@ function decodeTask(
 
   const parent = reader.integer("PARENT_TASK_UNIQUE_ID");
   const outlineLevel = reader.short("OUTLINE_LEVEL");
-  const expandedFlags = primaryMeta[12];
+  const collapsed = reader.metaBit(COLLAPSED_FIELD, COLLAPSED_FALLBACK_BIT);
 
   const manual =
     secondaryFlags === undefined
@@ -382,9 +385,13 @@ function decodeTask(
   }
 
   const work = reader.work("WORK");
-  if (work && !isFinite(work)) unknown("WORK", "non-finite work retained by raw bit pattern");
   const cost = reader.cost("COST");
-  if (cost && !isFinite(cost)) unknown("COST", "non-finite cost retained by raw bit pattern");
+  const fixedCost = reader.cost("FIXED_COST");
+  const accrualRaw = reader.short("FIXED_COST_ACCRUAL");
+  const fixedCostAccrual = accrualRaw === undefined ? undefined : accrual(accrualRaw);
+  if (typeof fixedCostAccrual === "object") {
+    unknown("FIXED_COST_ACCRUAL", "unknown cost accrual retained as a raw code");
+  }
 
   const percentComplete = reader.short("PERCENT_COMPLETE");
   if (percentComplete !== undefined && !inRange(percentComplete, 0, 100)) {
@@ -440,6 +447,8 @@ function decodeTask(
     deadline: reader.date("DEADLINE"),
     work,
     cost,
+    fixed_cost: fixedCost,
+    fixed_cost_accrual: fixedCostAccrual,
     percent_complete: percentComplete === undefined ? undefined : { raw: percentComplete },
     percent_work_complete:
       percentWorkComplete === undefined ? undefined : { raw: percentWorkComplete },
@@ -451,7 +460,7 @@ function decodeTask(
     milestone,
     summary: undefined,
     // The stored bit means collapsed, so its absence is the expanded state.
-    open: expandedFlags !== undefined && (expandedFlags & 0x02) === 0 ? true : undefined,
+    open: collapsed === false ? true : undefined,
     active,
     notes: notes(reader.bytes("NOTES")),
     extended,
@@ -459,7 +468,7 @@ function decodeTask(
 }
 
 /**
- * The effort-driven bit of Appendix B.1: +11 `0x10` for Project 2010, +13
+ * The effort-driven bit in primary metadata: +11 `0x10` for Project 2010, +13
  * `0x08` for Project 2013 and later.
  */
 export function effortDriven(primaryMeta: Uint8Array, version: number): boolean | undefined {
@@ -473,14 +482,6 @@ const inRange = (value: number, low: number, high: number): boolean =>
 /** Why an extended value is suspect, when it is. */
 export function extendedUnknownValue(field: Field, value: Value): string | undefined {
   switch (value.type) {
-    case "number":
-    case "work":
-    case "cost":
-    case "units":
-    case "rate":
-      return isFinite(value)
-        ? undefined
-        : "non-finite numeric value retained by raw bit pattern";
     case "duration":
       return hasUnknownUnit(value) ? "unknown duration unit retained as a raw code" : undefined;
     case "integer":

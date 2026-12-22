@@ -5,7 +5,7 @@
 // `snake_case`, identities are plain integers, and enumerations are
 // `snake_case` strings. Raw byte content is a `Uint8Array`.
 
-export type FormatId = "mpp14";
+export type FormatId = "mpp14" | "mspdi";
 
 export type Protection = "none" | "legacy" | "read_protected" | "write_reserved";
 
@@ -103,28 +103,44 @@ export interface Duration {
   estimated: boolean;
 }
 
-/**
- * A stored binary64 that is not finite: `raw` is absent and `raw_bits` holds
- * the stored bit pattern, for example `"0x7FF8000000000000"`.
- */
-export interface NonFinite {
-  raw?: undefined;
-  raw_bits: string;
-}
-
-type Finite<T> = T & { raw_bits?: undefined };
+// Every number is finite: a stored NaN or infinity is left absent and reported
+// as `unknown_value`.
 
 /** `raw` is thousandths of a minute. */
-export type Work = Finite<{ raw: number; hours: number }> | NonFinite;
+export interface Work {
+  raw: number;
+  hours: number;
+}
 
 /** `raw` is hundredths of a currency unit. */
-export type Cost = Finite<{ raw: number; amount: number }> | NonFinite;
+export interface Cost {
+  raw: number;
+  amount: number;
+}
 
 /** `raw` is hundredths of a percent. */
-export type Units = Finite<{ raw: number; percent: number }> | NonFinite;
+export interface Units {
+  raw: number;
+  percent: number;
+}
 
-/** `raw` is currency per `unit`. */
-export type Rate = (Finite<{ raw: number }> | NonFinite) & { unit: Unit };
+/**
+ * The unit a rate is quoted in: the unit Project displays a time-based rate
+ * in, or `"flat"` for a rate with no time component — a material resource's
+ * price per unit of material. Project stores the same code for a cost
+ * resource, which has no rate of its own.
+ */
+export type RateUnit = Unit | "flat";
+
+/**
+ * `raw` is the stored amount in major currency units: per hour whatever
+ * time `unit` Project displays it in, or per unit of material when `unit` is
+ * `"flat"`.
+ */
+export interface Rate {
+  raw: number;
+  unit: RateUnit;
+}
 
 export interface Percentage {
   raw: number;
@@ -144,15 +160,16 @@ export interface Notes {
 // --- Extended properties ---------------------------------------------------
 
 /**
- * A shared custom slot (`"text3"`, `"flag12"`, `"outline_code1"`) or a
- * format-native field identifier (`"mpp14:0x0B4000A4"`).
+ * A shared custom slot (`"text3"`, `"flag12"`, `"outline_code1"`), a
+ * format-native field identifier (`"mpp14:0x0B4000A4"`, `"mspdi:0x0B400033"`),
+ * or a source element with no base property (`"mspdi:FreeSlack"`).
  */
 export type FieldKey = string;
 
 export type Value =
   | { type: "flag"; raw: boolean }
   | { type: "integer"; raw: number }
-  | ({ type: "number" } & (Finite<{ raw: number }> | NonFinite))
+  | { type: "number"; raw: number }
   | { type: "text"; raw: string }
   | { type: "date"; raw: DateTime }
   | ({ type: "duration" } & Duration)
@@ -255,6 +272,9 @@ export interface Task {
   deadline?: DateTime;
   work?: Work;
   cost?: Cost;
+  /** The task's own cost, entered on the task and not on a resource; `cost` includes it. */
+  fixed_cost?: Cost;
+  fixed_cost_accrual?: Accrual;
   percent_complete?: Percentage;
   percent_work_complete?: Percentage;
   task_type?: TaskType;
@@ -279,7 +299,10 @@ export interface Assignment {
   task: number;
   resource: number;
   guid?: Guid;
-  /** Work resources: percent of full time. Material resources: the quantity. */
+  /**
+   * Work resources: percent of full time. Material resources: the quantity;
+   * with a `rate_scale`, the quantity per hour whatever the scale.
+   */
   units?: Units;
   start?: DateTime;
   finish?: DateTime;
@@ -294,6 +317,17 @@ export interface Assignment {
   leveling_delay?: Duration;
   /** How long after the task start this resource starts working. */
   delay?: Duration;
+  /**
+   * The resource's rate table this assignment is priced by; absent, it is
+   * table A. A table B–E the resource does not store has a rate of 0.
+   */
+  rate_table?: CostRateTableId;
+  /**
+   * Set for a material used per time: the unit its rate is displayed in.
+   * `units` stays per hour whatever it is. A file can store a scale on an
+   * assignment of another kind of resource; it means nothing there.
+   */
+  rate_scale?: Unit;
   notes?: Notes;
   extended: Extended;
 }
@@ -322,6 +356,31 @@ export type ResourceKind = "work" | "material" | "cost";
 
 export type Accrual = "start" | "end" | "prorated" | Unknown;
 
+/** One of a resource's five cost-rate tables. */
+export type CostRateTableId = "a" | "b" | "c" | "d" | "e" | Unknown;
+
+/** A resource's prices over time. */
+export interface CostRateTable {
+  id: CostRateTableId;
+  /**
+   * In the order the file stores them, which is date order in files Project
+   * writes. Never empty.
+   */
+  rates: CostRate[];
+}
+
+/** One row of a cost-rate table. */
+export interface CostRate {
+  /**
+   * In force from this moment until the next row; absent on a first row with
+   * no start of its own.
+   */
+  from?: DateTime;
+  standard_rate?: Rate;
+  overtime_rate?: Rate;
+  cost_per_use?: Cost;
+}
+
 export interface Resource {
   id: number;
   display_id?: number;
@@ -339,6 +398,12 @@ export interface Resource {
   standard_rate?: Rate;
   overtime_rate?: Rate;
   cost_per_use?: Cost;
+  /**
+   * The rate tables the file stores, A first; absent when it stores none.
+   * Without a table A the prices are `standard_rate`, `overtime_rate` and
+   * `cost_per_use`; with one, those can be out of date.
+   */
+  rate_tables?: CostRateTable[];
   accrue_at?: Accrual;
   available_from?: DateTime;
   available_to?: DateTime;

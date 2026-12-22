@@ -2,7 +2,17 @@
 // discarded default week, exceptions with their recurrences, and work weeks.
 
 import { describe, expect, it } from "vitest";
-import { readCalendars, recurrence, tuple } from "../src/mpp/calendar.js";
+import {
+  builtinWeek,
+  readCalendars,
+  recurrence,
+  resolveInheritance,
+  tuple,
+  type CalendarDraft,
+  type Day,
+} from "../src/mpp/calendar.js";
+import { WEEK } from "../src/mpp/props.js";
+import { Props } from "../src/mpp/props.js";
 import type { Calendar, Diagnostic } from "../src/types.js";
 import {
   concat,
@@ -10,6 +20,7 @@ import {
   fixedMeta,
   MemoryContainer,
   nextMultipleOfFour,
+  propertyBag,
   put,
   resize,
   u16le,
@@ -25,6 +36,7 @@ const WEEK_WIDTH = DAY_RECORD_WIDTH * 7;
 const EXCEPTION_RECORD_WIDTH = 92;
 const NAME_KEY = 1;
 const DEFINITION_KEY = 8;
+const DEFAULT_WEEK_KEY = 37_753_736;
 
 /** A day record: the "from base" flag, then `[start, length]` periods in tenths of a minute. */
 function dayRecord(fromBase: number, periods: readonly (readonly [number, number])[]): Uint8Array {
@@ -68,6 +80,7 @@ interface Source {
 function decode(
   sources: readonly Source[],
   version = 14,
+  defaultWeek?: Uint8Array,
 ): { calendars: Calendar[]; diagnostics: Diagnostic[] } {
   const records = sources.map((source) => {
     const [id, base, resource] = [source.id, source.base ?? 0, source.resource ?? -1];
@@ -94,7 +107,17 @@ function decode(
     ]),
   );
   const diagnostics = new Diagnostics();
-  const calendars = readCalendars(container, { application: "test", version }, 0, diagnostics);
+  const props = Props.parse(
+    propertyBag(defaultWeek === undefined ? [] : [[DEFAULT_WEEK_KEY, defaultWeek]]),
+  );
+  if (!(props instanceof Props)) throw new Error("property bag did not parse");
+  const calendars = readCalendars(
+    container,
+    props,
+    { application: "test", version },
+    0,
+    diagnostics,
+  );
   return { calendars, diagnostics: diagnostics.finish() };
 }
 
@@ -224,6 +247,70 @@ describe("inheritance", () => {
     expect(calendars[0]!.week[1]!.working).toBe(true);
   });
 
+  /** An all-inherited week with `day` defined as one period of `minutes`. */
+  const weekDefining = (day: number | undefined, minutes = 0): Day[] =>
+    WEEK.map((weekday, index) =>
+      index === day
+        ? { weekday, inherited: false, working: true, periods: [{ start: 5_400, length: minutes * 10 }] }
+        : { weekday, inherited: true, working: false, periods: [] },
+    );
+  const draft = (id: number, base: number | undefined, week: Day[]): CalendarDraft => ({
+    id,
+    name: undefined,
+    base,
+    resource: undefined,
+    guid: undefined,
+    week,
+    exceptions: [],
+    workWeeks: [],
+  });
+  const minutes = (day: Day): number =>
+    day.periods.reduce((total, period) => total + period.length / 10, 0);
+
+  it("takes the first defined day around a cycle", () => {
+    // 1 → 2 → 3 → 1, and 4 → 2 outside the cycle. Monday is defined only by
+    // 3, Tuesday only by 1; Wednesday by none, so it is the root day.
+    const calendars = [
+      draft(1, 2, weekDefining(2, 120)),
+      draft(2, 3, weekDefining(undefined)),
+      draft(3, 1, weekDefining(1, 60)),
+      draft(4, 2, weekDefining(undefined)),
+    ];
+    resolveInheritance(calendars, builtinWeek());
+    for (const calendar of calendars) {
+      expect(minutes(calendar.week[1]!), `Monday of ${calendar.id}`).toBe(60);
+      expect(minutes(calendar.week[2]!), `Tuesday of ${calendar.id}`).toBe(120);
+      expect(minutes(calendar.week[3]!), `Wednesday of ${calendar.id}`).toBe(480);
+      expect(calendar.week[0]!.working).toBe(false);
+    }
+  });
+
+  it("resolves a long base chain without recursion", () => {
+    // 1 → 2 → … → n; only the last calendar defines Monday.
+    const length = 50_000;
+    const calendars = Array.from({ length: length - 1 }, (_, index) =>
+      draft(index + 1, index + 2, weekDefining(undefined)),
+    );
+    calendars.push(draft(length, undefined, weekDefining(1, 60)));
+    resolveInheritance(calendars, builtinWeek());
+    expect(minutes(calendars[0]!.week[1]!)).toBe(60);
+    expect(calendars[0]!.week[2]!.periods).toHaveLength(2);
+  });
+
+  it("gives a resource only to a calendar with a base", () => {
+    // A new Project 2013+ file stores 0/0 for a base calendar.
+    const { calendars } = decode(
+      [
+        { id: 1, base: 0, resource: 0, name: "Standard", definition: week(1) },
+        { id: 2, base: 1, resource: 0, definition: week(1) },
+      ],
+      16,
+    );
+    expect(calendars[0]).not.toHaveProperty("base");
+    expect(calendars[0]).not.toHaveProperty("resource");
+    expect(calendars[1]).toMatchObject({ base: 1, resource: 0 });
+  });
+
   it("falls back to the built-in week for a base calendar", () => {
     const { calendar } = single(week(1));
     expect(calendar.week.map((day) => day.working)).toEqual([
@@ -251,6 +338,79 @@ describe("inheritance", () => {
     expect(calendars[0]).not.toHaveProperty("work_weeks");
     expect(calendars[0]!.extended).toEqual({});
     expect(diagnostics).toEqual([]);
+  });
+});
+
+describe("project default week", () => {
+  /**
+   * A Russian-locale project default week: Monday–Friday 09:00–13:00 and
+   * 14:00–18:00, as `DemoProject.mpp` stores it.
+   */
+  const localeWeek = (): Uint8Array =>
+    concat(
+      dayRecord(0, []),
+      ...Array.from({ length: 5 }, () =>
+        dayRecord(0, [
+          [5_400, 2_400],
+          [8_400, 2_400],
+        ]),
+      ),
+      dayRecord(0, []),
+    );
+  const starts = (day: Calendar["week"][number]): string[] =>
+    (day.periods ?? []).map((period) => period.from);
+  const chain: readonly Source[] = [
+    { id: 1, definition: week(1) },
+    { id: 2, base: 1, definition: week(1) },
+  ];
+
+  it("is the root of every inherited base day", () => {
+    const { calendars, diagnostics } = decode(chain, 14, localeWeek());
+    for (const calendar of calendars) {
+      const monday = calendar.week[1]!;
+      expect(monday).toMatchObject({ inherited: true, working: true });
+      expect(starts(monday)).toEqual(["09:00:00", "14:00:00"]);
+      expect(calendar.week[0]!.working).toBe(false);
+      expect(calendar.week[6]!.working).toBe(false);
+    }
+    expect(diagnostics).toEqual([]);
+  });
+
+  it("is the built-in week without a warning when absent", () => {
+    const { calendars, diagnostics } = decode(chain);
+    expect(starts(calendars[1]!.week[1]!)).toEqual(["08:00:00", "13:00:00"]);
+    expect(diagnostics).toEqual([]);
+  });
+
+  it("falls back to the built-in week with a warning when unusable", () => {
+    const short = localeWeek().subarray(0, WEEK_WIDTH - 1);
+    // Monday's second period starts at 13:00, where the first one ends.
+    const touching = put(localeWeek(), DAY_RECORD_WIDTH + 8 + 2, u16le(7_800));
+    for (const [value, code] of [
+      [short, "record_truncated"],
+      [touching, "record_skipped"],
+    ] as const) {
+      const { calendars, diagnostics } = decode(chain, 14, value);
+      expect(starts(calendars[0]!.week[1]!)).toEqual(["08:00:00", "13:00:00"]);
+      expect(diagnostics).toHaveLength(1);
+      expect(diagnostics[0]).toMatchObject({
+        severity: "warning",
+        code,
+        stream: "   114/Props",
+        offset: 28,
+        entity: "project",
+        field: "mpp14:0x02401388",
+      });
+    }
+  });
+
+  it("takes the built-in day for a day stored as default", () => {
+    const value = put(localeWeek(), DAY_RECORD_WIDTH, dayRecord(1, []));
+    const { calendars, diagnostics } = decode(chain, 14, value);
+    expect(starts(calendars[0]!.week[1]!)).toEqual(["08:00:00", "13:00:00"]);
+    expect(starts(calendars[0]!.week[2]!)).toEqual(["09:00:00", "14:00:00"]);
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0]).toMatchObject({ severity: "warning", code: "unknown_value" });
   });
 });
 
